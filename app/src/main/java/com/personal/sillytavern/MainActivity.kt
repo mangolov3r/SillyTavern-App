@@ -3,24 +3,38 @@ package com.personal.sillytavern
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.AlertDialog
+import android.app.DownloadManager
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
 import android.provider.Settings
+import android.util.Base64
+import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
+import android.webkit.URLUtil
+import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.biometric.BiometricManager
+import androidx.biometric.BiometricPrompt
 import androidx.core.app.ActivityCompat
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
@@ -37,6 +51,16 @@ class MainActivity : AppCompatActivity() {
     private val serverUrl = "http://127.0.0.1:8000"
     private val githubLatestReleaseApi =
         "https://api.github.com/repos/mangolov3r/SillyTavern-App/releases/latest"
+
+    private var filePathCallback: ValueCallback<Array<Uri>>? = null
+    private var isUnlocked = false
+
+    private val fileChooserLauncher =
+        registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+            val uris = WebChromeClient.FileChooserParams.parseResult(result.resultCode, result.data)
+            filePathCallback?.onReceiveValue(uris)
+            filePathCallback = null
+        }
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -62,31 +86,268 @@ class MainActivity : AppCompatActivity() {
             loadWithOverviewMode = true
         }
 
-        // JS Bridge for SillyTavern Extension (Notifications + Theme Color Sync + Manual Update Check)
         webView.addJavascriptInterface(STBridge(), "STAndroid")
 
-        webView.webChromeClient = WebChromeClient()
-        webView.webViewClient = object : WebViewClient() {
-            override fun onPageFinished(view: WebView?, url: String?) {
-                super.onPageFinished(view, url)
-                injectThemeObserver()
+        // 파일 불러오기(캐릭터 카드 PNG/JSON 업로드)
+        webView.webChromeClient = object : WebChromeClient() {
+            override fun onShowFileChooser(
+                view: WebView?,
+                callback: ValueCallback<Array<Uri>>?,
+                params: FileChooserParams?
+            ): Boolean {
+                filePathCallback?.onReceiveValue(null)
+                filePathCallback = callback
+                return try {
+                    val intent = params?.createIntent() ?: Intent(Intent.ACTION_GET_CONTENT).apply {
+                        addCategory(Intent.CATEGORY_OPENABLE)
+                        type = "*/*"
+                    }
+                    fileChooserLauncher.launch(intent)
+                    true
+                } catch (e: Exception) {
+                    filePathCallback = null
+                    false
+                }
             }
         }
 
-        webView.loadUrl(serverUrl)
+        // 파일 다운로드 (일반 URL + blob: 캐릭터/JSON 저장)
+        webView.setDownloadListener { url, userAgent, contentDisposition, mimeType, _ ->
+            if (url.startsWith("blob:") || url.startsWith("data:")) {
+                val fileName = URLUtil.guessFileName(url, contentDisposition, mimeType)
+                downloadBlobViaJs(url, fileName, mimeType ?: "application/octet-stream")
+            } else {
+                try {
+                    val request = DownloadManager.Request(Uri.parse(url)).apply {
+                        setMimeType(mimeType)
+                        addRequestHeader("cookie", CookieManager.getInstance().getCookie(url))
+                        addRequestHeader("User-Agent", userAgent)
+                        setTitle(URLUtil.guessFileName(url, contentDisposition, mimeType))
+                        setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                        setDestinationInExternalPublicDir(
+                            Environment.DIRECTORY_DOWNLOADS,
+                            URLUtil.guessFileName(url, contentDisposition, mimeType)
+                        )
+                    }
+                    val dm = getSystemService(DOWNLOAD_SERVICE) as DownloadManager
+                    dm.enqueue(request)
+                    Toast.makeText(this, "다운로드를 시작했습니다.", Toast.LENGTH_SHORT).show()
+                } catch (e: Exception) {
+                    Toast.makeText(this, "다운로드 실패: ${e.message}", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
 
-        // Check GitHub Releases for app updates
-        checkForUpdates(silentIfLatest = true)
+        // 외부 링크는 기본 브라우저로 열기
+        webView.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                val uri = request?.url ?: return false
+                val host = uri.host ?: return false
+                return if (host == "127.0.0.1" || host == "localhost") {
+                    false
+                } else {
+                    try {
+                        startActivity(Intent(Intent.ACTION_VIEW, uri))
+                    } catch (_: Exception) { }
+                    true
+                }
+            }
+
+            override fun onPageFinished(view: WebView?, url: String?) {
+                super.onPageFinished(view, url)
+                injectThemeObserver()
+                injectAsmrAndToggle()
+            }
+        }
+
+        authenticateAndLoad()
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 if (webView.canGoBack()) {
                     webView.goBack()
                 } else {
-                    moveTaskToBack(true) // Back button minimizes instead of killing server session
+                    moveTaskToBack(true)
                 }
             }
         })
+    }
+
+    private fun authenticateAndLoad() {
+        val biometricManager = BiometricManager.from(this)
+        val authenticators = BiometricManager.Authenticators.BIOMETRIC_STRONG or
+            BiometricManager.Authenticators.DEVICE_CREDENTIAL
+
+        if (biometricManager.canAuthenticate(authenticators) != BiometricManager.BIOMETRIC_SUCCESS) {
+            // 기기에 잠금(지문/PIN)이 설정되어 있지 않으면 바로 실행
+            isUnlocked = true
+            webView.loadUrl(serverUrl)
+            checkForUpdates(silentIfLatest = true)
+            return
+        }
+
+        val executor = ContextCompat.getMainExecutor(this)
+        val prompt = BiometricPrompt(this, executor, object : BiometricPrompt.AuthenticationCallback() {
+            override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                super.onAuthenticationSucceeded(result)
+                isUnlocked = true
+                webView.loadUrl(serverUrl)
+                checkForUpdates(silentIfLatest = true)
+            }
+
+            override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                super.onAuthenticationError(errorCode, errString)
+                Toast.makeText(this@MainActivity, "인증 취소됨: $errString", Toast.LENGTH_SHORT).show()
+                finish()
+            }
+        })
+
+        val promptInfo = BiometricPrompt.PromptInfo.Builder()
+            .setTitle("SillyTavern 잠금 해제")
+            .setSubtitle("앱을 열려면 지문 또는 기기 잠금을 인증하세요")
+            .setAllowedAuthenticators(authenticators)
+            .build()
+
+        prompt.authenticate(promptInfo)
+    }
+
+    private fun downloadBlobViaJs(blobUrl: String, fileName: String, mimeType: String) {
+        val safeName = fileName.replace("'", "")
+        val safeMime = mimeType.replace("'", "")
+        val js = """
+            (async function() {
+                try {
+                    const res = await fetch('$blobUrl');
+                    const blob = await res.blob();
+                    const reader = new FileReader();
+                    reader.onloadend = function() {
+                        window.STAndroid.saveBase64File(reader.result, '$safeName', '$safeMime');
+                    };
+                    reader.readAsDataURL(blob);
+                } catch (e) {
+                    console.error('Blob download failed', e);
+                }
+            })();
+        """.trimIndent()
+        webView.evaluateJavascript(js, null)
+    }
+
+    private fun getSoundMode(): String {
+        val prefs = getSharedPreferences("st_prefs", Context.MODE_PRIVATE)
+        return prefs.getString("sound_mode", "asmr") ?: "asmr" // asmr | vibrate | silent
+    }
+
+    private fun injectThemeObserver() {
+        val js = """
+            (function() {
+                function syncTheme() {
+                    try {
+                        const bg = getComputedStyle(document.body).backgroundColor || '#1e1e1e';
+                        if (window.STAndroid && window.STAndroid.setThemeColor) {
+                            window.STAndroid.setThemeColor(bg);
+                        }
+                    } catch (e) {}
+                }
+                syncTheme();
+                setInterval(syncTheme, 2000);
+            })();
+        """.trimIndent()
+        webView.evaluateJavascript(js, null)
+    }
+
+    private fun injectAsmrAndToggle() {
+        val initialMode = getSoundMode()
+        val js = """
+            (function() {
+                if (window.__stAsmrInstalled) return;
+                window.__stAsmrInstalled = true;
+
+                let mode = '$initialMode'; // asmr | vibrate | silent
+                let audioCtx = null;
+
+                function ensureCtx() {
+                    if (!audioCtx) {
+                        const AC = window.AudioContext || window.webkitAudioContext;
+                        if (AC) audioCtx = new AC();
+                    }
+                    if (audioCtx && audioCtx.state === 'suspended') {
+                        audioCtx.resume().catch(() => {});
+                    }
+                }
+
+                // 부드러운 ASMR 타건음 / 클릭음 합성
+                function playAsmr(type) {
+                    if (mode === 'silent') return;
+                    if (mode === 'vibrate') {
+                        if (window.STAndroid && window.STAndroid.vibrate) {
+                            window.STAndroid.vibrate(type === 'key' ? 12 : 20);
+                        }
+                        return;
+                    }
+                    try {
+                        ensureCtx();
+                        if (!audioCtx) return;
+                        const now = audioCtx.currentTime;
+                        const osc = audioCtx.createOscillator();
+                        const gain = audioCtx.createGain();
+                        const filter = audioCtx.createBiquadFilter();
+
+                        if (type === 'key') {
+                            // 낮은 톤의 부드러운 기계식/우드 타건음
+                            osc.type = 'triangle';
+                            osc.frequency.setValueAtTime(160 + Math.random() * 40, now);
+                            osc.frequency.exponentialRampToValueAtTime(55, now + 0.045);
+                            filter.type = 'lowpass';
+                            filter.frequency.setValueAtTime(650, now);
+                            gain.gain.setValueAtTime(0.08, now);
+                            gain.gain.exponentialRampToValueAtTime(0.001, now + 0.05);
+                            osc.connect(filter);
+                            filter.connect(gain);
+                            gain.connect(audioCtx.destination);
+                            osc.start(now);
+                            osc.stop(now + 0.055);
+                        } else {
+                            // 톡 하는 맑은 물방울/버튼 클릭 ASMR
+                            osc.type = 'sine';
+                            osc.frequency.setValueAtTime(420, now);
+                            osc.frequency.exponentialRampToValueAtTime(180, now + 0.035);
+                            gain.gain.setValueAtTime(0.06, now);
+                            gain.gain.exponentialRampToValueAtTime(0.001, now + 0.04);
+                            osc.connect(gain);
+                            gain.connect(audioCtx.destination);
+                            osc.start(now);
+                            osc.stop(now + 0.045);
+                        }
+                    } catch (e) {}
+                }
+
+                document.addEventListener('keydown', () => playAsmr('key'), true);
+                document.addEventListener('click', (e) => {
+                    if (e.target && e.target.id === '__st_asmr_btn') return;
+                    if (e.target && e.target.closest('button, a, .menu_button, .fa-solid, .interactable')) {
+                        playAsmr('tap');
+                    }
+                }, true);
+
+                // 우측 하단 작은 사운드/진동/무음 토글 버튼
+                const labels = { asmr: '🔊', vibrate: '📳', silent: '🔇' };
+                const btn = document.createElement('button');
+                btn.id = '__st_asmr_btn';
+                btn.textContent = labels[mode] || '🔊';
+                btn.style.cssText = 'position:fixed;right:12px;bottom:72px;z-index:99999;width:36px;height:36px;border-radius:50%;border:1px solid rgba(255,255,255,0.25);background:rgba(0,0,0,0.45);color:#fff;font-size:16px;backdrop-filter:blur(6px);display:flex;align-items:center;justify-content:center;padding:0;';
+                btn.addEventListener('click', (e) => {
+                    e.stopPropagation();
+                    mode = mode === 'asmr' ? 'vibrate' : (mode === 'vibrate' ? 'silent' : 'asmr');
+                    btn.textContent = labels[mode];
+                    if (window.STAndroid && window.STAndroid.setSoundMode) {
+                        window.STAndroid.setSoundMode(mode);
+                    }
+                    playAsmr('tap');
+                });
+                document.body.appendChild(btn);
+            })();
+        """.trimIndent()
+        webView.evaluateJavascript(js, null)
     }
 
     private fun getInstalledVersionCode(): Long {
@@ -109,7 +370,6 @@ class MainActivity : AppCompatActivity() {
                     connectTimeout = 8000
                     readTimeout = 8000
                 }
-
                 if (conn.responseCode != 200) {
                     if (!silentIfLatest) {
                         runOnUiThread {
@@ -143,9 +403,7 @@ class MainActivity : AppCompatActivity() {
                             AlertDialog.Builder(this)
                                 .setTitle("새 업데이트 있음 ($tagName)")
                                 .setMessage("최신 버전의 SillyTavern 앱이 있습니다. 지금 업데이트할까요?")
-                                .setPositiveButton("업데이트") { _, _ ->
-                                    downloadAndInstallApk(apkUrl)
-                                }
+                                .setPositiveButton("업데이트") { _, _ -> downloadAndInstallApk(apkUrl) }
                                 .setNegativeButton("나중에", null)
                                 .show()
                         }
@@ -188,17 +446,11 @@ class MainActivity : AppCompatActivity() {
                     readTimeout = 30000
                 }
                 conn.inputStream.use { input ->
-                    apkFile.outputStream().use { output ->
-                        input.copyTo(output)
-                    }
+                    apkFile.outputStream().use { output -> input.copyTo(output) }
                 }
 
                 runOnUiThread {
-                    val apkUri = FileProvider.getUriForFile(
-                        this,
-                        "$packageName.fileprovider",
-                        apkFile
-                    )
+                    val apkUri = FileProvider.getUriForFile(this, "$packageName.fileprovider", apkFile)
                     val installIntent = Intent(Intent.ACTION_VIEW).apply {
                         setDataAndType(apkUri, "application/vnd.android.package-archive")
                         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
@@ -212,24 +464,6 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }.start()
-    }
-
-    private fun injectThemeObserver() {
-        val js = """
-            (function() {
-                function syncTheme() {
-                    try {
-                        const bg = getComputedStyle(document.body).backgroundColor || '#1e1e1e';
-                        if (window.STAndroid && window.STAndroid.setThemeColor) {
-                            window.STAndroid.setThemeColor(bg);
-                        }
-                    } catch (e) {}
-                }
-                syncTheme();
-                setInterval(syncTheme, 2000);
-            })();
-        """.trimIndent()
-        webView.evaluateJavascript(js, null)
     }
 
     private fun startKeepAliveService() {
@@ -246,11 +480,7 @@ class MainActivity : AppCompatActivity() {
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
                 != PackageManager.PERMISSION_GRANTED
             ) {
-                ActivityCompat.requestPermissions(
-                    this,
-                    arrayOf(Manifest.permission.POST_NOTIFICATIONS),
-                    100
-                )
+                ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.POST_NOTIFICATIONS), 100)
             }
         }
     }
@@ -295,10 +525,48 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
-        fun checkUpdate() {
-            runOnUiThread {
-                checkForUpdates(silentIfLatest = false)
+        fun saveBase64File(dataUrl: String, fileName: String, mimeType: String) {
+            try {
+                val base64 = dataUrl.substringAfter(",")
+                val bytes = Base64.decode(base64, Base64.DEFAULT)
+                val downloadsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                val file = File(downloadsDir, fileName.ifBlank { "sillytavern_export.json" })
+                file.writeBytes(bytes)
+                runOnUiThread {
+                    Toast.makeText(this@MainActivity, "저장 완료: Download/${file.name}", Toast.LENGTH_LONG).show()
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    Toast.makeText(this@MainActivity, "파일 저장 실패: ${e.message}", Toast.LENGTH_LONG).show()
+                }
             }
+        }
+
+        @JavascriptInterface
+        fun setSoundMode(mode: String) {
+            getSharedPreferences("st_prefs", Context.MODE_PRIVATE)
+                .edit()
+                .putString("sound_mode", mode)
+                .apply()
+        }
+
+        @JavascriptInterface
+        fun vibrate(ms: Long) {
+            try {
+                val vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    val vm = getSystemService(VIBRATOR_MANAGER_SERVICE) as VibratorManager
+                    vm.defaultVibrator
+                } else {
+                    @Suppress("DEPRECATION")
+                    getSystemService(VIBRATOR_SERVICE) as Vibrator
+                }
+                vibrator.vibrate(VibrationEffect.createOneShot(ms, VibrationEffect.DEFAULT_AMPLITUDE))
+            } catch (_: Exception) { }
+        }
+
+        @JavascriptInterface
+        fun checkUpdate() {
+            runOnUiThread { checkForUpdates(silentIfLatest = false) }
         }
 
         @JavascriptInterface
@@ -322,10 +590,7 @@ class MainActivity : AppCompatActivity() {
                     Color.parseColor(trimmed)
                 } else if (trimmed.startsWith("rgb")) {
                     val nums = trimmed.substringAfter("(").substringBefore(")").split(",")
-                    val r = nums[0].trim().toInt()
-                    val g = nums[1].trim().toInt()
-                    val b = nums[2].trim().toInt()
-                    Color.rgb(r, g, b)
+                    Color.rgb(nums[0].trim().toInt(), nums[1].trim().toInt(), nums[2].trim().toInt())
                 } else null
             } catch (e: Exception) {
                 null
