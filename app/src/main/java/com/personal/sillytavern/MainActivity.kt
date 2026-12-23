@@ -2,31 +2,41 @@ package com.personal.sillytavern
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.AlertDialog
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.view.View
+import android.provider.Settings
 import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.core.view.WindowInsetsControllerCompat
+import org.json.JSONObject
+import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
 
 class MainActivity : AppCompatActivity() {
 
     private lateinit var webView: WebView
     private val serverUrl = "http://127.0.0.1:8000"
+    private val githubLatestReleaseApi =
+        "https://api.github.com/repos/mangolov3r/SillyTavern-App/releases/latest"
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -52,7 +62,7 @@ class MainActivity : AppCompatActivity() {
             loadWithOverviewMode = true
         }
 
-        // JS Bridge for SillyTavern Extension (Notifications + Theme Color Sync)
+        // JS Bridge for SillyTavern Extension (Notifications + Theme Color Sync + Manual Update Check)
         webView.addJavascriptInterface(STBridge(), "STAndroid")
 
         webView.webChromeClient = WebChromeClient()
@@ -65,6 +75,9 @@ class MainActivity : AppCompatActivity() {
 
         webView.loadUrl(serverUrl)
 
+        // Check GitHub Releases for app updates
+        checkForUpdates(silentIfLatest = true)
+
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 if (webView.canGoBack()) {
@@ -74,6 +87,131 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         })
+    }
+
+    private fun getInstalledVersionCode(): Long {
+        val info = packageManager.getPackageInfo(packageName, 0)
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            info.longVersionCode
+        } else {
+            @Suppress("DEPRECATION")
+            info.versionCode.toLong()
+        }
+    }
+
+    private fun checkForUpdates(silentIfLatest: Boolean) {
+        Thread {
+            try {
+                val conn = (URL(githubLatestReleaseApi).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    setRequestProperty("Accept", "application/vnd.github+json")
+                    setRequestProperty("User-Agent", "SillyTavern-App-Updater")
+                    connectTimeout = 8000
+                    readTimeout = 8000
+                }
+
+                if (conn.responseCode != 200) {
+                    if (!silentIfLatest) {
+                        runOnUiThread {
+                            Toast.makeText(this, "업데이트 확인 실패 (HTTP ${conn.responseCode})", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                    return@Thread
+                }
+
+                val json = JSONObject(conn.inputStream.bufferedReader().use { it.readText() })
+                val tagName = json.optString("tag_name", "")
+                val remoteCode = tagName.substringAfterLast(".").toLongOrNull() ?: 0L
+                val currentCode = getInstalledVersionCode()
+
+                val assets = json.optJSONArray("assets")
+                var apkUrl: String? = null
+                if (assets != null) {
+                    for (i in 0 until assets.length()) {
+                        val asset = assets.getJSONObject(i)
+                        val name = asset.optString("name", "")
+                        if (name.endsWith(".apk")) {
+                            apkUrl = asset.optString("browser_download_url", null)
+                            break
+                        }
+                    }
+                }
+
+                if (remoteCode > currentCode && !apkUrl.isNullOrBlank()) {
+                    runOnUiThread {
+                        if (!isFinishing && !isDestroyed) {
+                            AlertDialog.Builder(this)
+                                .setTitle("새 업데이트 있음 ($tagName)")
+                                .setMessage("최신 버전의 SillyTavern 앱이 있습니다. 지금 업데이트할까요?")
+                                .setPositiveButton("업데이트") { _, _ ->
+                                    downloadAndInstallApk(apkUrl)
+                                }
+                                .setNegativeButton("나중에", null)
+                                .show()
+                        }
+                    }
+                } else if (!silentIfLatest) {
+                    runOnUiThread {
+                        Toast.makeText(this, "현재 최신 버전입니다.", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            } catch (e: Exception) {
+                if (!silentIfLatest) {
+                    runOnUiThread {
+                        Toast.makeText(this, "업데이트 확인 중 오류: ${e.message}", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+        }.start()
+    }
+
+    private fun downloadAndInstallApk(apkUrl: String) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
+            Toast.makeText(this, "먼저 '이 출처의 앱 허용'을 켜주세요.", Toast.LENGTH_LONG).show()
+            val settingsIntent = Intent(
+                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                Uri.parse("package:$packageName")
+            )
+            startActivity(settingsIntent)
+            return
+        }
+
+        Toast.makeText(this, "업데이트 다운로드 중...", Toast.LENGTH_SHORT).show()
+        Thread {
+            try {
+                val apkFile = File(cacheDir, "update.apk")
+                if (apkFile.exists()) apkFile.delete()
+
+                val conn = (URL(apkUrl).openConnection() as HttpURLConnection).apply {
+                    instanceFollowRedirects = true
+                    connectTimeout = 15000
+                    readTimeout = 30000
+                }
+                conn.inputStream.use { input ->
+                    apkFile.outputStream().use { output ->
+                        input.copyTo(output)
+                    }
+                }
+
+                runOnUiThread {
+                    val apkUri = FileProvider.getUriForFile(
+                        this,
+                        "$packageName.fileprovider",
+                        apkFile
+                    )
+                    val installIntent = Intent(Intent.ACTION_VIEW).apply {
+                        setDataAndType(apkUri, "application/vnd.android.package-archive")
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    startActivity(installIntent)
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    Toast.makeText(this, "다운로드 실패: ${e.message}", Toast.LENGTH_LONG).show()
+                }
+            }
+        }.start()
     }
 
     private fun injectThemeObserver() {
@@ -154,6 +292,13 @@ class MainActivity : AppCompatActivity() {
 
             val manager = getSystemService(NotificationManager::class.java)
             manager.notify((System.currentTimeMillis() % 100000).toInt(), notification)
+        }
+
+        @JavascriptInterface
+        fun checkUpdate() {
+            runOnUiThread {
+                checkForUpdates(silentIfLatest = false)
+            }
         }
 
         @JavascriptInterface
