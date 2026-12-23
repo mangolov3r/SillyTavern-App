@@ -20,6 +20,7 @@ import android.os.Vibrator
 import android.os.VibratorManager
 import android.provider.Settings
 import android.util.Base64
+import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.URLUtil
@@ -40,6 +41,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
 import org.json.JSONObject
 import java.io.File
 import java.net.HttpURLConnection
@@ -47,6 +49,7 @@ import java.net.URL
 
 class MainActivity : AppCompatActivity() {
 
+    private lateinit var swipeRefresh: SwipeRefreshLayout
     private lateinit var webView: WebView
     private val serverUrl = "http://127.0.0.1:8000"
     private val githubLatestReleaseApi =
@@ -70,8 +73,27 @@ class MainActivity : AppCompatActivity() {
         createAlertChannel()
         startKeepAliveService()
 
-        webView = WebView(this)
-        setContentView(webView)
+        swipeRefresh = SwipeRefreshLayout(this).apply {
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            setOnChildScrollUpCallback { _, _ -> webView.scrollY > 0 }
+            setOnRefreshListener {
+                webView.clearCache(false)
+                webView.reload()
+            }
+        }
+
+        webView = WebView(this).apply {
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        }
+
+        swipeRefresh.addView(webView)
+        setContentView(swipeRefresh)
 
         webView.settings.apply {
             javaScriptEnabled = true
@@ -155,6 +177,7 @@ class MainActivity : AppCompatActivity() {
 
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
+                swipeRefresh.isRefreshing = false
                 injectThemeObserver()
                 injectAsmrAndToggle()
             }
@@ -179,7 +202,6 @@ class MainActivity : AppCompatActivity() {
             BiometricManager.Authenticators.DEVICE_CREDENTIAL
 
         if (biometricManager.canAuthenticate(authenticators) != BiometricManager.BIOMETRIC_SUCCESS) {
-            // 기기에 잠금(지문/PIN)이 설정되어 있지 않으면 바로 실행
             isUnlocked = true
             webView.loadUrl(serverUrl)
             checkForUpdates(silentIfLatest = true)
@@ -203,7 +225,7 @@ class MainActivity : AppCompatActivity() {
         })
 
         val promptInfo = BiometricPrompt.PromptInfo.Builder()
-            .setTitle("SillyTavern 잠금 해제")
+            .setTitle("STrawberry 잠금 해제")
             .setSubtitle("앱을 열려면 지문 또는 기기 잠금을 인증하세요")
             .setAllowedAuthenticators(authenticators)
             .build()
@@ -234,7 +256,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun getSoundMode(): String {
         val prefs = getSharedPreferences("st_prefs", Context.MODE_PRIVATE)
-        return prefs.getString("sound_mode", "asmr") ?: "asmr" // asmr | vibrate | silent
+        return prefs.getString("sound_mode", "asmr") ?: "asmr"
     }
 
     private fun injectThemeObserver() {
@@ -262,7 +284,7 @@ class MainActivity : AppCompatActivity() {
                 if (window.__stAsmrInstalled) return;
                 window.__stAsmrInstalled = true;
 
-                let mode = '$initialMode'; // asmr | vibrate | silent
+                let mode = '$initialMode';
                 let audioCtx = null;
 
                 function ensureCtx() {
@@ -275,7 +297,6 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
 
-                // 부드러운 ASMR 타건음 / 클릭음 합성
                 function playAsmr(type) {
                     if (mode === 'silent') return;
                     if (mode === 'vibrate') {
@@ -293,7 +314,6 @@ class MainActivity : AppCompatActivity() {
                         const filter = audioCtx.createBiquadFilter();
 
                         if (type === 'key') {
-                            // 낮은 톤의 부드러운 기계식/우드 타건음
                             osc.type = 'triangle';
                             osc.frequency.setValueAtTime(160 + Math.random() * 40, now);
                             osc.frequency.exponentialRampToValueAtTime(55, now + 0.045);
@@ -307,7 +327,6 @@ class MainActivity : AppCompatActivity() {
                             osc.start(now);
                             osc.stop(now + 0.055);
                         } else {
-                            // 톡 하는 맑은 물방울/버튼 클릭 ASMR
                             osc.type = 'sine';
                             osc.frequency.setValueAtTime(420, now);
                             osc.frequency.exponentialRampToValueAtTime(180, now + 0.035);
@@ -328,23 +347,6 @@ class MainActivity : AppCompatActivity() {
                         playAsmr('tap');
                     }
                 }, true);
-
-                // 우측 하단 작은 사운드/진동/무음 토글 버튼
-                const labels = { asmr: '🔊', vibrate: '📳', silent: '🔇' };
-                const btn = document.createElement('button');
-                btn.id = '__st_asmr_btn';
-                btn.textContent = labels[mode] || '🔊';
-                btn.style.cssText = 'position:fixed;right:12px;bottom:72px;z-index:99999;width:36px;height:36px;border-radius:50%;border:1px solid rgba(255,255,255,0.25);background:rgba(0,0,0,0.45);color:#fff;font-size:16px;backdrop-filter:blur(6px);display:flex;align-items:center;justify-content:center;padding:0;';
-                btn.addEventListener('click', (e) => {
-                    e.stopPropagation();
-                    mode = mode === 'asmr' ? 'vibrate' : (mode === 'vibrate' ? 'silent' : 'asmr');
-                    btn.textContent = labels[mode];
-                    if (window.STAndroid && window.STAndroid.setSoundMode) {
-                        window.STAndroid.setSoundMode(mode);
-                    }
-                    playAsmr('tap');
-                });
-                document.body.appendChild(btn);
             })();
         """.trimIndent()
         webView.evaluateJavascript(js, null)
@@ -402,7 +404,7 @@ class MainActivity : AppCompatActivity() {
                         if (!isFinishing && !isDestroyed) {
                             AlertDialog.Builder(this)
                                 .setTitle("새 업데이트 있음 ($tagName)")
-                                .setMessage("최신 버전의 SillyTavern 앱이 있습니다. 지금 업데이트할까요?")
+                                .setMessage("최신 버전의 STrawberry 앱이 있습니다. 지금 업데이트할까요?")
                                 .setPositiveButton("업데이트") { _, _ -> downloadAndInstallApk(apkUrl) }
                                 .setNegativeButton("나중에", null)
                                 .show()
